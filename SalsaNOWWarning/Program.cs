@@ -9,11 +9,15 @@ namespace GfnOpenUrl
 {
     internal static class Program
     {
-        private const string SdkVersion = "5.0.0.39012467";
-        private const float SdkVersionShort = 5.0f;
+        // Update these when GeForce NOW ships a new runtime SDK version.
+        private const string GfnSdkVersion = "5.0.0.39012467";
+        private const float GfnSdkVersionMajor = 5.0f;
 
-        private const string TargetCountryCode = "JO"; // ISO 3166-1 Alpha-2 for Jordan
+        // Consumer alert settings. TargetCountryCode is an ISO 3166-1 Alpha-2 code.
+        private const string TargetCountryCode = "JO"; // Jordan
         private const string TargetUrl = "https://dpadguy.github.io/SalsaNOW-AlertPage/";
+        private const string LogFolderName = "SalsaNOWWarning";
+        private const string LogFileName = "SalsaNOWWarning.log";
 
         private const int gfnSuccess = 0;
         private const int gfnDllNotPresent = -2;
@@ -117,6 +121,38 @@ namespace GfnOpenUrl
             }
         }
 
+        private static string GetLogPath()
+        {
+            string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                root = Path.GetTempPath();
+            }
+
+            return Path.Combine(Path.Combine(root, LogFolderName), LogFileName);
+        }
+
+        private static void Log(string message)
+        {
+            try
+            {
+                string path = GetLogPath();
+                string directory = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+
+                File.AppendAllText(
+                    path,
+                    "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + message + Environment.NewLine);
+            }
+            catch
+            {
+                // The alert itself must not fail because the log file is unavailable.
+            }
+        }
+
         private static string ResolveGfnDllPath()
         {
             string programW6432 = Environment.GetEnvironmentVariable("ProgramW6432");
@@ -148,7 +184,7 @@ namespace GfnOpenUrl
             return Path.Combine(fallbackRoot, @"NVIDIA Corporation\GeForceNOW\SDK\GFN_V2.dll");
         }
 
-        private static void OpenUrlLocally(string url)
+        private static bool OpenUrlLocally(string url)
         {
             try
             {
@@ -157,10 +193,13 @@ namespace GfnOpenUrl
                     FileName = url,
                     UseShellExecute = true
                 });
+                Log("Opened the alert locally: " + url);
+                return true;
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignore local launch failure and exit cleanly
+                Log("Could not open the alert locally (" + url + "): " + ex.Message);
+                return false;
             }
         }
 
@@ -170,7 +209,12 @@ namespace GfnOpenUrl
             if (rc == gfnThrottled)
             {
                 Thread.Sleep(2500);
-                openUrl(url);
+                rc = openUrl(url);
+            }
+
+            if (rc < 0)
+            {
+                Log("gfnOpenURLOnClient returned " + rc + " for " + url + "; opening it locally too.");
             }
         }
 
@@ -180,38 +224,65 @@ namespace GfnOpenUrl
             IntPtr lib = LoadLibraryW(dllPath);
             if (lib == IntPtr.Zero)
             {
+                int error = Marshal.GetLastWin32Error();
+                Log("Could not load GFN SDK from " + dllPath + " (Win32 error " + error + "). Opening the alert locally as a fallback.");
+                OpenUrlLocally(TargetUrl);
                 return gfnSuccess;
             }
 
             int result = Initialize(lib);
             if (result < 0)
             {
+                Log("GFN SDK initialization failed with " + result + " (SDK version " + GfnSdkVersion + "). Opening the alert locally as a fallback.");
+                OpenUrlLocally(TargetUrl);
                 return gfnSuccess;
             }
 
-            if (IsClientInJordan(lib))
+            try
             {
+                int countryResult = CheckClientCountry(lib);
+                if (countryResult < 0)
+                {
+                    Log("Could not read the GFN client country code (result " + countryResult + "). Opening the alert locally as a fallback.");
+                    OpenUrlLocally(TargetUrl);
+                    return gfnSuccess;
+                }
+
+                if (countryResult == 0)
+                {
+                    Log("GFN client country is not " + TargetCountryCode + "; alert skipped.");
+                    return gfnSuccess;
+                }
+
+                Log("GFN client country is " + TargetCountryCode + "; opening the alert.");
                 OpenUrlFn openUrl = GetFn<OpenUrlFn>(lib, "gfnOpenURLOnClient");
                 if (openUrl != null)
                 {
                     OpenUrlViaGfn(openUrl, TargetUrl);
                 }
+                else
+                {
+                    Log("gfnOpenURLOnClient was not found in the GFN SDK; opening the alert locally only.");
+                }
 
                 OpenUrlLocally(TargetUrl);
+                return gfnSuccess;
             }
-
-            Shutdown(lib);
-            return gfnSuccess;
+            finally
+            {
+                Shutdown(lib);
+            }
         }
 
-        private static bool IsClientInJordan(IntPtr lib)
+        // Returns 1 for the target country, 0 for another country, and a negative GFN result code on error.
+        private static int CheckClientCountry(IntPtr lib)
         {
             GetClientInfoFn getClientInfo = GetFn<GetClientInfoFn>(lib, "gfnGetClientInfo")
                 ?? GetFn<GetClientInfoFn>(lib, "GfnGetClientInfo");
 
             if (getClientInfo == null)
             {
-                return false;
+                return gfnAPINotFound;
             }
 
             GfnClientInfoBuffer buf = new GfnClientInfoBuffer
@@ -223,7 +294,7 @@ namespace GfnOpenUrl
             int rc = getClientInfo(ref buf);
             if (rc < 0)
             {
-                return false;
+                return rc;
             }
 
             for (int i = 0; i < buf.raw.Length - 2; i++)
@@ -239,28 +310,52 @@ namespace GfnOpenUrl
                     string code = Encoding.ASCII.GetString(buf.raw, i, 2);
                     if (string.Equals(code, TargetCountryCode, StringComparison.OrdinalIgnoreCase))
                     {
-                        return true;
+                        return 1;
                     }
                 }
             }
 
-            return false;
+            return 0;
         }
 
         private static int Initialize(IntPtr lib)
         {
+            int v3Result = gfnAPINotFound;
             InitializeV3Fn initV3 = GetFn<InitializeV3Fn>(lib, "gfnInitializeRuntimeSdk3");
             if (initV3 != null)
             {
-                return initV3(SdkVersion);
+                v3Result = initV3(GfnSdkVersion);
+                if (v3Result >= 0)
+                {
+                    Log("Initialized the GFN SDK with version " + GfnSdkVersion + ".");
+                    return v3Result;
+                }
+
+                Log("gfnInitializeRuntimeSdk3(" + GfnSdkVersion + ") failed with " + v3Result + ".");
             }
 
             InitializeV2Fn initV2 = GetFn<InitializeV2Fn>(lib, "gfnInitializeRuntimeSdk2");
             if (initV2 != null)
             {
-                return initV2(SdkVersionShort);
+                int v2Result = initV2(GfnSdkVersionMajor);
+                if (v2Result >= 0)
+                {
+                    Log("Initialized the GFN SDK with major version " + GfnSdkVersionMajor + ".");
+                }
+                else
+                {
+                    Log("gfnInitializeRuntimeSdk2(" + GfnSdkVersionMajor + ") failed with " + v2Result + ".");
+                }
+
+                return v2Result;
             }
 
+            if (initV3 != null)
+            {
+                return v3Result;
+            }
+
+            Log("Neither gfnInitializeRuntimeSdk3 nor gfnInitializeRuntimeSdk2 was found in the GFN SDK.");
             return gfnAPINotFound;
         }
 
