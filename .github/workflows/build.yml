@@ -1,0 +1,44 @@
+name: Build
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build x64
+    runs-on: windows-2022
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+        with:
+          msbuild-architecture: x64
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild '.\SalsaNOWWarning\SalsaNOWWarning.csproj' /t:Build /p:Configuration=Release /p:Platform=AnyCPU /v:minimal /bl:warning.binlog
+
+      - name: Verify output
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path '.\SalsaNOWWarning\bin\Release\SalsaNOWWarning.exe')) { throw 'Warning executable is missing' }
+          Get-ChildItem '.\SalsaNOWWarning\bin\Release' -File
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: salsanowwarning-x64-${{ github.sha }}
+          path: SalsaNOWWarning/bin/Release/
+          if-no-files-found: error
